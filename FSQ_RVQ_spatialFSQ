@@ -1,0 +1,2831 @@
+#-------------RVQ--------------------------
+
+
+# ----------------- Vector Quantizer -----------------
+# --------------------------------------------------
+# Finite Scalar Quantization
+# --------------------------------------------------
+# --------------------------------------------------
+# Residual Vector Quantizer (RVQ)
+# --------------------------------------------------
+# --------------------------------------------------
+# Required Imports
+# --------------------------------------------------
+
+import os
+import numpy as np
+import tensorflow as tf
+
+from tensorflow import keras
+from tensorflow.keras import layers
+
+class RVQ(layers.Layer):
+
+    def __init__(
+        self,
+        embedding_dim=256,
+        num_embeddings=1024,
+        num_quantizers=4,
+        beta=0.25,
+        **kwargs
+    ):
+
+        super().__init__(**kwargs)
+
+        self.embedding_dim = embedding_dim
+        self.num_embeddings = num_embeddings
+        self.num_quantizers = num_quantizers
+        self.beta = beta
+
+        # Separate codebook for each quantization stage
+        self.codebooks = [
+            layers.Embedding(
+                input_dim=num_embeddings,
+                output_dim=embedding_dim,
+                embeddings_initializer="uniform",
+                name=f"codebook_{i}"
+            )
+            for i in range(num_quantizers)
+        ]
+
+    # --------------------------------------------------
+    # Build all embedding layers
+    # --------------------------------------------------
+
+    def build(self, input_shape):
+
+        for codebook in self.codebooks:
+
+            if not codebook.built:
+
+                codebook.build((None,))
+
+        super().build(input_shape)
+
+    # --------------------------------------------------
+    # Forward pass
+    # --------------------------------------------------
+
+    def call(self, x, training=None):
+
+        residual = x
+
+        quantized_sum = tf.zeros_like(x)
+
+        all_indices = []
+
+        total_codebook_loss = tf.constant(0.0, dtype=x.dtype)
+
+        total_commitment_loss = tf.constant(0.0, dtype=x.dtype)
+
+        for codebook in self.codebooks:
+
+            # Flatten spatial dimensions
+            flat_residual = tf.reshape(
+                residual,
+                [-1, self.embedding_dim]
+            )
+
+            # Access already-built embedding weights
+            embeddings = codebook.embeddings
+
+            # Calculate squared Euclidean distances
+            distances = (
+                tf.reduce_sum(
+                    tf.square(flat_residual),
+                    axis=1,
+                    keepdims=True
+                )
+                - 2.0 * tf.matmul(
+                    flat_residual,
+                    embeddings,
+                    transpose_b=True
+                )
+                + tf.reduce_sum(
+                    tf.square(embeddings),
+                    axis=1
+                )
+            )
+
+            # Find nearest codebook entry
+            indices = tf.argmin(
+                distances,
+                axis=1,
+                output_type=tf.int32
+            )
+
+            # Retrieve quantized vectors
+            quantized = codebook(indices)
+
+            quantized = tf.reshape(
+                quantized,
+                tf.shape(x)
+            )
+
+            # Codebook loss
+            codebook_loss = tf.reduce_mean(
+                tf.square(
+                    tf.stop_gradient(residual) - quantized
+                )
+            )
+
+            # Commitment loss
+            commitment_loss = tf.reduce_mean(
+                tf.square(
+                    residual - tf.stop_gradient(quantized)
+                )
+            )
+
+            total_codebook_loss += codebook_loss
+
+            total_commitment_loss += commitment_loss
+
+            # Straight-through estimator
+            quantized_st = (
+                residual +
+                tf.stop_gradient(quantized - residual)
+            )
+
+            quantized_sum += quantized_st
+
+            # Calculate next residual
+            residual = (
+                residual -
+                tf.stop_gradient(quantized)
+            )
+
+            all_indices.append(
+                tf.reshape(
+                    indices,
+                    tf.shape(x)[:-1]
+                )
+            )
+
+        # Average losses across quantization stages
+        total_codebook_loss /= self.num_quantizers
+
+        total_commitment_loss /= self.num_quantizers
+
+        # RVQ loss
+        rvq_loss = (
+            total_codebook_loss +
+            self.beta * total_commitment_loss
+        )
+
+        self.add_loss(rvq_loss)
+
+        # Shape: (B, 56, 56, num_quantizers)
+        tokens = tf.stack(
+            all_indices,
+            axis=-1
+        )
+
+        return quantized_sum, tokens
+
+    # --------------------------------------------------
+    # Decode tokens into quantized latent vectors
+    # --------------------------------------------------
+
+    def decode_indices(self, tokens):
+
+        quantized_sum = tf.zeros(
+            tf.concat(
+                [
+                    tf.shape(tokens)[:-1],
+                    [self.embedding_dim]
+                ],
+                axis=0
+            ),
+            dtype=self.compute_dtype
+        )
+
+        for i, codebook in enumerate(self.codebooks):
+
+            indices = tokens[..., i]
+
+            quantized = codebook(indices)
+
+            quantized_sum += quantized
+
+        return quantized_sum
+
+    # --------------------------------------------------
+    # Configuration
+    # --------------------------------------------------
+
+    def get_config(self):
+
+        config = super().get_config()
+
+        config.update({
+            "embedding_dim": self.embedding_dim,
+            "num_embeddings": self.num_embeddings,
+            "num_quantizers": self.num_quantizers,
+            "beta": self.beta
+        })
+
+        return config
+
+vgg = tf.keras.applications.VGG16(include_top=False, weights="imagenet")
+vgg.trainable = False
+
+def perceptual_loss(x, y):
+    # VGG expects inputs in range [0,255] and BGR ordering
+    x_v = tf.keras.applications.vgg16.preprocess_input(x * 255.0)
+    y_v = tf.keras.applications.vgg16.preprocess_input(y * 255.0)
+    feat_x = vgg(x_v)
+    feat_y = vgg(y_v)
+    return tf.reduce_mean((feat_x - feat_y) ** 2)
+
+
+# --------------------------------------------------
+# Encoder
+# --------------------------------------------------
+
+def get_encoder(latent_dim=256):
+
+    inputs = keras.Input(
+        shape=(224, 224, 3)
+    )
+
+    # 224 x 224 x 3
+    x = layers.Conv2D(
+        128,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(inputs)
+
+    # 112 x 112 x 128
+    x = layers.Conv2D(
+        256,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(x)
+
+    # 56 x 56 x 256
+    x = layers.Conv2D(
+        latent_dim,
+        1,
+        padding="same"
+    )(x)
+
+    # Output: 56 x 56 x 256
+
+    return keras.Model(
+        inputs,
+        x,
+        name="encoder"
+    )
+
+# ----------------- Decoder -----------------
+
+# --------------------------------------------------
+# Decoder
+# --------------------------------------------------
+
+def get_decoder(latent_dim=256):
+
+    inputs = keras.Input(
+        shape=(56, 56, latent_dim)
+    )
+
+    # 56 x 56 x 256
+    x = layers.Conv2DTranspose(
+        256,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(inputs)
+
+    # 112 x 112 x 256
+    x = layers.Conv2DTranspose(
+        128,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(x)
+
+    # 224 x 224 x 128
+    outputs = layers.Conv2DTranspose(
+        3,
+        3,
+        padding="same",
+        activation="sigmoid"
+    )(x)
+
+    # 224 x 224 x 3
+
+    return keras.Model(
+        inputs,
+        outputs,
+        name="decoder"
+    )
+# ----------------- VQ-VAE Model -----------------
+# --------------------------------------------------
+# Build FSQ-VAE
+# --------------------------------------------------
+
+
+# --------------------------------------------------
+# Build RVQ-VAE
+# --------------------------------------------------
+
+def get_rvqvae(
+    latent_dim=256,
+    num_embeddings=1024,
+    num_quantizers=4
+):
+
+    encoder = get_encoder(latent_dim)
+
+    decoder = get_decoder(latent_dim)
+
+    rvq_layer = RVQ(
+        embedding_dim=latent_dim,
+        num_embeddings=num_embeddings,
+        num_quantizers=num_quantizers
+    )
+
+    inputs = keras.Input(
+        shape=(224, 224, 3)
+    )
+
+    latents = encoder(inputs)
+
+    quantized, tokens = rvq_layer(latents)
+
+    outputs = decoder(quantized)
+
+    rvqvae = keras.Model(
+        inputs,
+        [outputs, tokens],
+        name="rvq_vae"
+    )
+
+    
+    return (
+        rvqvae,
+        encoder,
+        decoder,
+        rvq_layer
+    )
+
+
+# ----------------- Decode from Tokens -----------------
+# --------------------------------------------------
+# Decode token IDs into images
+# --------------------------------------------------
+
+# --------------------------------------------------
+# Decode images from RVQ tokens
+# --------------------------------------------------
+
+def decode_from_tokens(
+    tokens,
+    rvq_layer,
+    decoder
+):
+
+    quantized_latents = rvq_layer.decode_indices(tokens)
+
+    reconstructed = decoder(
+        quantized_latents,
+        training=False
+    )
+
+    return reconstructed
+# ----------------- VQVAE Trainer -----------------
+# --------------------------------------------------
+# FSQ-VAE Trainer
+# --------------------------------------------------
+LATENT_DIM = 256
+
+NUM_EMBEDDINGS = 1024
+
+NUM_QUANTIZERS = 4
+
+# --------------------------------------------------
+# RVQ-VAE Configuration
+# --------------------------------------------------
+
+LATENT_DIM = 256
+NUM_EMBEDDINGS = 1024
+NUM_QUANTIZERS = 4
+
+# --------------------------------------------------
+# Build RVQ-VAE
+# --------------------------------------------------
+
+rvqvae, encoder, decoder, rvq_layer = get_rvqvae(
+    latent_dim=LATENT_DIM,
+    num_embeddings=NUM_EMBEDDINGS,
+    num_quantizers=NUM_QUANTIZERS
+)
+
+# --------------------------------------------------
+# Test RVQ-VAE
+# --------------------------------------------------
+
+dummy_input = tf.zeros(
+    (1, 224, 224, 3)
+)
+
+dummy_reconstruction, dummy_tokens = rvqvae(
+    dummy_input,
+    training=False
+)
+
+print("RVQ-VAE created successfully")
+
+print("Input shape:", dummy_input.shape)
+
+print("Reconstruction shape:", dummy_reconstruction.shape)
+
+print("Token shape:", dummy_tokens.shape)
+
+print("Number of codebooks:", NUM_QUANTIZERS)
+
+print("Vocabulary size per codebook:", NUM_EMBEDDINGS)
+
+print("Total possible combinations:", NUM_EMBEDDINGS ** NUM_QUANTIZERS)
+
+
+
+# --------------------------------------------------
+# Required Imports
+# --------------------------------------------------
+
+import os
+import numpy as np
+import tensorflow as tf
+
+from tensorflow import keras
+from tensorflow.keras import layers
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import ReduceLROnPlateau
+
+
+class RVQVAETrainer(tf.keras.Model):
+
+    def __init__(
+        self,
+        latent_dim=256,
+        num_embeddings=1024,
+        num_quantizers=4,
+        **kwargs
+    ):
+
+        super().__init__(**kwargs)
+
+        (
+            self.rvqvae,
+            self.encoder,
+            self.decoder,
+            self.rvq_layer
+        ) = get_rvqvae(
+            latent_dim=latent_dim,
+            num_embeddings=num_embeddings,
+            num_quantizers=num_quantizers
+        )
+
+        self.total_loss_tracker = keras.metrics.Mean(
+            name="total_loss"
+        )
+
+        self.recon_loss_tracker = keras.metrics.Mean(
+            name="reconstruction_loss"
+        )
+
+    @property
+    def metrics(self):
+
+        return [
+            self.total_loss_tracker,
+            self.recon_loss_tracker
+        ]
+
+    def train_step(self, data):
+
+        images, _, _ = tf.keras.utils.unpack_x_y_sample_weight(data)
+
+        with tf.GradientTape() as tape:
+
+            reconstructed, tokens = self.rvqvae(
+                images,
+                training=True
+            )
+
+            recon_loss = tf.reduce_mean(
+                tf.square(images - reconstructed)
+            )
+
+            rvq_loss = tf.add_n(self.rvqvae.losses)
+
+            total_loss = recon_loss + rvq_loss
+
+        gradients = tape.gradient(
+            total_loss,
+            self.rvqvae.trainable_variables
+        )
+
+        gradient_variable_pairs = [
+            (gradient, variable)
+            for gradient, variable in zip(
+                gradients,
+                self.rvqvae.trainable_variables
+            )
+                if gradient is not None
+        ]
+
+        self.optimizer.apply_gradients(
+            gradient_variable_pairs
+        )
+
+        self.total_loss_tracker.update_state(total_loss)
+
+        self.recon_loss_tracker.update_state(recon_loss)
+
+        return {
+            "total_loss": self.total_loss_tracker.result(),
+            "reconstruction_loss": self.recon_loss_tracker.result(),
+            "rvq_loss": rvq_loss
+        }
+
+    def test_step(self, data):
+
+        images, _, _ = tf.keras.utils.unpack_x_y_sample_weight(data)
+
+        reconstructed, tokens = self.rvqvae(
+            images,
+            training=False
+        )
+
+        recon_loss = tf.reduce_mean(
+            tf.square(images - reconstructed)
+        )
+
+        rvq_loss = tf.add_n(self.rvqvae.losses)
+
+        total_loss = recon_loss + rvq_loss
+
+        self.total_loss_tracker.update_state(total_loss)
+
+        self.recon_loss_tracker.update_state(recon_loss)
+
+        return {
+            "total_loss": self.total_loss_tracker.result(),
+            "reconstruction_loss": self.recon_loss_tracker.result(),
+            "rvq_loss": rvq_loss
+        }
+
+
+# --------------------------------------------------
+# Initialize trainer
+# --------------------------------------------------
+
+# --------------------------------------------------
+# RVQ configuration
+# --------------------------------------------------
+
+
+
+rvqvae_trainer = RVQVAETrainer(
+    latent_dim=LATENT_DIM,
+    num_embeddings=NUM_EMBEDDINGS,
+    num_quantizers=NUM_QUANTIZERS
+)
+
+_ = rvqvae_trainer.rvqvae(
+    tf.zeros((1, 224, 224, 3))
+)
+
+# --------------------------------------------------
+# Test RVQ-VAE Trainer with One Sample
+# --------------------------------------------------
+
+# Create one random RGB image
+test_image = tf.random.uniform(
+    shape=(1, 224, 224, 3),
+    minval=0.0,
+    maxval=1.0,
+    dtype=tf.float32
+)
+
+print("Input image shape:", test_image.shape)
+
+# --------------------------------------------------
+# 1. Test Forward Pass
+# --------------------------------------------------
+
+reconstructed, tokens = rvqvae_trainer.rvqvae(
+    test_image,
+    training=False
+)
+
+print("\nForward Pass:")
+print("Reconstruction shape:", reconstructed.shape)
+print("Token shape:", tokens.shape)
+
+# --------------------------------------------------
+# 2. Test Reconstruction Loss
+# --------------------------------------------------
+
+reconstruction_loss = tf.reduce_mean(
+    tf.square(test_image - reconstructed)
+)
+
+print("\nReconstruction Loss:", reconstruction_loss.numpy())
+
+# --------------------------------------------------
+# 3. Test RVQ Loss
+# --------------------------------------------------
+
+rvq_loss = tf.add_n(
+    rvqvae_trainer.rvqvae.losses
+)
+
+print("RVQ Loss:", rvq_loss.numpy())
+
+# --------------------------------------------------
+# 4. Test Total Loss
+# --------------------------------------------------
+
+total_loss = reconstruction_loss + rvq_loss
+
+print("Total Loss:", total_loss.numpy())
+
+# --------------------------------------------------
+# 5. Test Token Values
+# --------------------------------------------------
+
+print("\nToken Information:")
+
+print("Minimum token:", tf.reduce_min(tokens).numpy())
+
+print("Maximum token:", tf.reduce_max(tokens).numpy())
+
+print("Token dtype:", tokens.dtype)
+
+print("Number of quantization stages:", tokens.shape[-1])
+
+# --------------------------------------------------
+# 6. Test Backpropagation
+# --------------------------------------------------
+
+with tf.GradientTape() as tape:
+
+    reconstructed, tokens = rvqvae_trainer.rvqvae(
+        test_image,
+        training=True
+    )
+
+    recon_loss = tf.reduce_mean(
+        tf.square(test_image - reconstructed)
+    )
+
+    rvq_loss = tf.add_n(
+        rvqvae_trainer.rvqvae.losses
+    )
+
+    loss = recon_loss + rvq_loss
+
+gradients = tape.gradient(
+    loss,
+    rvqvae_trainer.rvqvae.trainable_variables
+)
+
+valid_gradients = [
+    g for g in gradients if g is not None
+]
+
+print("\nGradient Information:")
+
+print("Trainable variables:", len(gradients))
+
+print("Variables with gradients:", len(valid_gradients))
+
+print("Backpropagation successful:", len(valid_gradients) > 0)
+
+# --------------------------------------------------
+# 7. Test One Training Step
+# --------------------------------------------------
+
+rvqvae_trainer.compile(
+    optimizer=Adam(learning_rate=1e-3)
+)
+
+train_result = rvqvae_trainer.train_step(test_image)
+
+print("\nOne Training Step:")
+
+for name, value in train_result.items():
+    print(name, ":", value.numpy())
+
+print("\nRVQ-VAE testing completed.")
+# ----------------- Example Usage -----------------
+
+
+
+import os
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras.preprocessing import image
+
+# from vector_quantizer import VQVAETrainer, get_vqvae, get_encoder, get_decoder, VectorQuantizer
+
+DATASET_ROOT = (
+    "/kaggle/input/datasets/hsankesara/"
+    "flickr-image-dataset/flickr30k_images"
+)
+
+IMAGE_ROOT = os.path.join(
+    DATASET_ROOT,
+    "flickr30k_images"
+)
+
+CAPTION_PATH = os.path.join(
+    DATASET_ROOT,
+    "results.csv"
+)
+
+saved_model="/kaggle/working/vq_epoch_4.npy"
+
+# --------------------------------------------------
+# Save FSQ-VAE weights
+# --------------------------------------------------
+
+class SaveFSQVAEWeights(keras.callbacks.Callback):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.output_dir = "/kaggle/working"
+
+        os.makedirs(
+            self.output_dir,
+            exist_ok=True
+        )
+
+    def on_epoch_end(self, epoch, logs=None):
+
+        # Save complete FSQ-VAE
+        self.model.fsqvae.save_weights(
+            os.path.join(
+                self.output_dir,
+                "fsqvae.weights.h5"
+            )
+        )
+
+        # Save encoder
+        self.model.encoder.save_weights(
+            os.path.join(
+                self.output_dir,
+                "encoder_fsq.weights.h5"
+            )
+        )
+
+        # Save decoder
+        self.model.decoder.save_weights(
+            os.path.join(
+                self.output_dir,
+                "decoder_fsq.weights.h5"
+            )
+        )
+
+        print(
+            f"\nFSQ-VAE weights saved after epoch {epoch + 1}"
+        )
+
+# --------------------------------------------------
+# Train FSQ-VAE
+# --------------------------------------------------
+
+callbacks = [
+    SaveFSQVAEWeights(),
+
+    keras.callbacks.ReduceLROnPlateau(
+        monitor="val_reconstruction_loss",
+        factor=0.5,
+        patience=2,
+        min_lr=1e-6,
+        verbose=1
+    ),
+
+    keras.callbacks.EarlyStopping(
+        monitor="val_reconstruction_loss",
+        patience=5,
+        restore_best_weights=True,
+        verbose=1
+    )
+]
+
+history = fsqvae_trainer.fit(
+    train_dataset,
+    validation_data=val_dataset,
+    epochs=EPOCHS,
+    callbacks=callbacks
+)
+
+# --------------------------------------------------
+# Plot losses
+# --------------------------------------------------
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(
+    history.history["reconstruction_loss"],
+    label="Training Reconstruction Loss"
+)
+
+plt.plot(
+    history.history["val_reconstruction_loss"],
+    label="Validation Reconstruction Loss"
+)
+
+plt.xlabel("Epoch")
+plt.ylabel("MSE Loss")
+
+plt.title("FSQ-VAE Training")
+
+plt.legend()
+
+plt.grid(True)
+
+plt.show()
+
+
+# --------------------------------------------------
+# Get trained components
+# --------------------------------------------------
+
+# --------------------------------------------------
+# Test RVQ-VAE
+# --------------------------------------------------
+
+rvqvae = rvqvae_trainer.rvqvae
+
+encoder = rvqvae_trainer.encoder
+
+decoder = rvqvae_trainer.decoder
+
+rvq_layer = rvqvae_trainer.rvq_layer
+
+test_images = next(iter(val_dataset))[:4]
+
+latents = encoder(
+    test_images,
+    training=False
+)
+
+quantized, tokens = rvq_layer(
+    latents,
+    training=False
+)
+
+reconstructed = decode_from_tokens(
+    tokens,
+    rvq_layer,
+    decoder
+)
+
+print("Original:", test_images.shape)
+
+print("Latent:", latents.shape)
+
+print("Quantized:", quantized.shape)
+
+print("RVQ tokens:", tokens.shape)
+
+print("Reconstructed:", reconstructed.shape)
+
+
+#0---------------------------------------------------------------------------------------------------------------------------------------------------
+
+#--------------------------------FSQ---------------------------------------------------------------------------------------------------------------
+
+
+import os
+import glob
+import numpy as np
+import tensorflow as tf
+import matplotlib.pyplot as plt
+
+from tensorflow import keras
+from tensorflow.keras import layers
+from tensorflow.keras.optimizers import Adam
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+IMAGE_SIZE = 224
+CHANNELS = 3
+
+LATENT_DIM = 256
+
+# FSQ configuration
+FSQ_LEVELS = (5, 5, 5, 8)
+
+FSQ_DIMENSIONS = len(FSQ_LEVELS)
+
+FSQ_VOCAB_SIZE = int(np.prod(FSQ_LEVELS))
+
+# Training configuration
+MAX_IMAGES = 10000
+BATCH_SIZE = 16
+EPOCHS = 10
+LEARNING_RATE = 1e-3
+
+VALIDATION_SPLIT = 0.1
+
+AUTOTUNE = tf.data.AUTOTUNE
+
+tf.random.set_seed(42)
+np.random.seed(42)
+
+print("FSQ dimensions:", FSQ_DIMENSIONS)
+print("FSQ vocabulary size:", FSQ_VOCAB_SIZE)
+
+# --------------------------------------------------
+# Dataset paths
+# --------------------------------------------------
+
+DATASET_ROOT = (
+    "/kaggle/input/datasets/hsankesara/"
+    "flickr-image-dataset"
+)
+
+IMAGE_ROOT = os.path.join(
+    DATASET_ROOT,
+    "flickr30k_images"
+)
+
+# --------------------------------------------------
+# Find image files
+# --------------------------------------------------
+
+image_files = []
+
+for extension in ["jpg", "jpeg", "png"]:
+    image_files.extend(
+        glob.glob(
+            os.path.join(
+                IMAGE_ROOT,
+                "**",
+                f"*.{extension}"
+            ),
+            recursive=True
+        )
+    )
+
+image_files = sorted(set(image_files))
+
+print("Total images found:", len(image_files))
+
+if len(image_files) == 0:
+    raise ValueError(
+        "No images found. Check the Flickr30k dataset path."
+    )
+
+# --------------------------------------------------
+# Select first 10,000 images
+# --------------------------------------------------
+
+image_files = image_files[:MAX_IMAGES]
+
+print("Selected images:", len(image_files))
+
+# --------------------------------------------------
+# Train-validation split
+# --------------------------------------------------
+
+np.random.shuffle(image_files)
+
+split_index = int(
+    len(image_files) * (1 - VALIDATION_SPLIT)
+)
+
+train_files = image_files[:split_index]
+val_files = image_files[split_index:]
+
+print("Training images:", len(train_files))
+print("Validation images:", len(val_files))
+
+
+
+# --------------------------------------------------
+# Image preprocessing
+# --------------------------------------------------
+
+def load_image(image_path):
+
+    image = tf.io.read_file(image_path)
+
+    image = tf.io.decode_image(
+        image,
+        channels=3,
+        expand_animations=False
+    )
+
+    image.set_shape([None, None, 3])
+
+    image = tf.image.resize(
+        image,
+        [IMAGE_SIZE, IMAGE_SIZE]
+    )
+
+    image = tf.cast(image, tf.float32) / 255.0
+
+    return image
+
+
+# --------------------------------------------------
+# Dataset creation
+# --------------------------------------------------
+
+def create_dataset(files, training=True):
+
+    dataset = tf.data.Dataset.from_tensor_slices(files)
+
+    if training:
+        dataset = dataset.shuffle(
+            buffer_size=min(len(files), 2000),
+            reshuffle_each_iteration=True
+        )
+
+    dataset = dataset.map(
+        load_image,
+        num_parallel_calls=AUTOTUNE
+    )
+
+    dataset = dataset.batch(
+        BATCH_SIZE,
+        drop_remainder=False
+    )
+
+    dataset = dataset.prefetch(AUTOTUNE)
+
+    return dataset
+
+
+train_dataset = create_dataset(
+    train_files,
+    training=True
+)
+
+val_dataset = create_dataset(
+    val_files,
+    training=False
+)
+
+# --------------------------------------------------
+# Inspect one batch
+# --------------------------------------------------
+
+sample_images = next(iter(train_dataset))
+
+print("Image batch shape:", sample_images.shape)
+print("Minimum pixel value:", tf.reduce_min(sample_images).numpy())
+print("Maximum pixel value:", tf.reduce_max(sample_images).numpy())
+
+
+
+
+
+# ----------------- Vector Quantizer -----------------
+# --------------------------------------------------
+# Finite Scalar Quantization
+# --------------------------------------------------
+
+
+class FSQ(layers.Layer):
+
+    def __init__(
+        self,
+        embedding_dim=256,
+        levels=(5, 5, 5, 8),
+        **kwargs
+    ):
+
+        super().__init__(**kwargs)
+
+        self.embedding_dim = embedding_dim
+        self.levels = tuple(int(v) for v in levels)
+
+        self.num_dimensions = len(self.levels)
+        self.vocab_size = int(np.prod(self.levels))
+
+        self.project_in = layers.Dense(
+            self.num_dimensions,
+            name="project_in"
+        )
+
+        self.project_out = layers.Dense(
+            embedding_dim,
+            name="project_out"
+        )
+
+        basis = np.cumprod(
+            [1] + list(self.levels[:-1])
+        ).astype(np.int32)
+
+        self.basis = tf.constant(
+            basis,
+            dtype=tf.int32
+        )
+
+        self.levels_tensor = tf.constant(
+            self.levels,
+            dtype=tf.int32
+        )
+
+        self.levels_float = tf.constant(
+            self.levels,
+            dtype=tf.float32
+        )
+
+    # --------------------------------------------------
+    # Build
+    # --------------------------------------------------
+
+    def build(self, input_shape):
+
+        self.project_in.build(input_shape)
+
+        projected_shape = (
+            input_shape[:-1] +
+            (self.num_dimensions,)
+        )
+
+        self.project_out.build(projected_shape)
+
+        super().build(input_shape)
+
+    # --------------------------------------------------
+    # Quantization
+    # --------------------------------------------------
+
+    def fsq_quantize(self, z):
+
+        z = tf.cast(z, tf.float32)
+
+        z = tf.tanh(z)
+
+        level_values = (
+            self.levels_float - 1.0
+        )
+
+        scaled = (
+            (z + 1.0) *
+            level_values / 2.0
+        )
+
+        rounded = tf.clip_by_value(
+            tf.round(scaled),
+            0.0,
+            level_values
+        )
+
+        quantized = (
+            2.0 * rounded / level_values
+        ) - 1.0
+
+        # Straight-through estimator
+
+        quantized_st = (
+            z +
+            tf.stop_gradient(
+                quantized - z
+            )
+        )
+
+        return (
+            quantized_st,
+            tf.cast(rounded, tf.int32)
+        )
+
+    # --------------------------------------------------
+    # Codes to token IDs
+    # --------------------------------------------------
+
+    def codes_to_indices(self, codes):
+
+        codes = tf.cast(
+            codes,
+            tf.int32
+        )
+
+        indices = tf.reduce_sum(
+            codes * self.basis,
+            axis=-1
+        )
+
+        return indices
+
+    # --------------------------------------------------
+    # Token IDs to codes
+    # --------------------------------------------------
+
+    def indices_to_codes(self, indices):
+
+        indices = tf.cast(
+            indices,
+            tf.int32
+        )
+
+        digits = tf.math.floormod(
+            indices[..., tf.newaxis] // self.basis,
+            self.levels_tensor
+        )
+
+        codes = (
+            2.0 *
+            tf.cast(digits, tf.float32) /
+            (self.levels_float - 1.0)
+        ) - 1.0
+
+        return codes
+
+    # --------------------------------------------------
+    # Forward pass
+    # --------------------------------------------------
+
+    def call(self, x):
+
+        z = self.project_in(x)
+
+        quantized, rounded = self.fsq_quantize(z)
+
+        tokens = self.codes_to_indices(
+            rounded
+        )
+
+        output = self.project_out(
+            quantized
+        )
+
+        return output, tokens
+
+    # --------------------------------------------------
+    # Decode token IDs
+    # --------------------------------------------------
+
+    def decode_indices(self, tokens):
+
+        codes = self.indices_to_codes(
+            tokens
+        )
+
+        return self.project_out(codes)
+
+    # --------------------------------------------------
+    # Serialization
+    # --------------------------------------------------
+
+    def get_config(self):
+
+        config = super().get_config()
+
+        config.update({
+            "embedding_dim": self.embedding_dim,
+            "levels": self.levels
+        })
+
+        return config
+
+
+vgg = tf.keras.applications.VGG16(include_top=False, weights="imagenet")
+vgg.trainable = False
+
+def perceptual_loss(x, y):
+    # VGG expects inputs in range [0,255] and BGR ordering
+    x_v = tf.keras.applications.vgg16.preprocess_input(x * 255.0)
+    y_v = tf.keras.applications.vgg16.preprocess_input(y * 255.0)
+    feat_x = vgg(x_v)
+    feat_y = vgg(y_v)
+    return tf.reduce_mean((feat_x - feat_y) ** 2)
+
+
+# --------------------------------------------------
+# Encoder
+# --------------------------------------------------
+
+def get_encoder(latent_dim=256):
+
+    inputs = keras.Input(
+        shape=(224, 224, 3)
+    )
+
+    # 224 x 224 x 3
+    x = layers.Conv2D(
+        128,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(inputs)
+
+    # 112 x 112 x 128
+    x = layers.Conv2D(
+        256,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(x)
+
+    # 56 x 56 x 256
+    x = layers.Conv2D(
+        latent_dim,
+        1,
+        padding="same"
+    )(x)
+
+    # Output: 56 x 56 x 256
+
+    return keras.Model(
+        inputs,
+        x,
+        name="encoder"
+    )
+
+# ----------------- Decoder -----------------
+
+# --------------------------------------------------
+# Decoder
+# --------------------------------------------------
+
+def get_decoder(latent_dim=256):
+
+    inputs = keras.Input(
+        shape=(56, 56, latent_dim)
+    )
+
+    # 56 x 56 x 256
+    x = layers.Conv2DTranspose(
+        256,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(inputs)
+
+    # 112 x 112 x 256
+    x = layers.Conv2DTranspose(
+        128,
+        4,
+        strides=2,
+        padding="same",
+        activation="relu"
+    )(x)
+
+    # 224 x 224 x 128
+    outputs = layers.Conv2DTranspose(
+        3,
+        3,
+        padding="same",
+        activation="sigmoid"
+    )(x)
+
+    # 224 x 224 x 3
+
+    return keras.Model(
+        inputs,
+        outputs,
+        name="decoder"
+    )
+# ----------------- VQ-VAE Model -----------------
+# --------------------------------------------------
+# Build FSQ-VAE
+# --------------------------------------------------
+
+
+def get_fsqvae(
+    latent_dim=256,
+    levels=(5, 5, 5, 8)
+):
+
+    encoder = get_encoder(latent_dim)
+
+    decoder = get_decoder(latent_dim)
+
+    fsq_layer = FSQ(
+        embedding_dim=latent_dim,
+        levels=levels
+    )
+
+    inputs = keras.Input(
+        shape=(224, 224, 3)
+    )
+
+    # Encode
+    latents = encoder(inputs)
+
+    # FSQ quantization
+    quantized, tokens = fsq_layer(latents)
+
+    # Decode
+    outputs = decoder(quantized)
+
+    fsqvae = keras.Model(
+        inputs,
+        [outputs, tokens],
+        name="fsq_vae"
+    )
+
+    return (
+        fsqvae,
+        encoder,
+        decoder,
+        fsq_layer
+    )
+
+fsqvae, encoder, decoder, fsq_layer = get_fsqvae(
+    latent_dim=LATENT_DIM,
+    levels=FSQ_LEVELS
+)
+
+dummy_input = tf.zeros(
+    (1, 224, 224, 3),
+    dtype=tf.float32
+)
+
+dummy_reconstruction, dummy_tokens = fsqvae(
+    dummy_input,
+    training=False
+)
+
+print("FSQ-VAE created successfully")
+
+print("Input:", dummy_input.shape)
+
+print("Encoder:", encoder(dummy_input).shape)
+
+print("Reconstruction:", dummy_reconstruction.shape)
+
+print("Tokens:", dummy_tokens.shape)
+
+print("Token minimum:", tf.reduce_min(dummy_tokens).numpy())
+
+print("Token maximum:", tf.reduce_max(dummy_tokens).numpy())
+
+print("Vocabulary:", FSQ_VOCAB_SIZE)
+
+# ----------------- Decode from Tokens -----------------
+# --------------------------------------------------
+# Decode token IDs into images
+# --------------------------------------------------
+
+def decode_from_tokens(
+    tokens,
+    fsq_layer,
+    decoder
+):
+
+    # Convert token IDs into 4-dimensional FSQ codes
+    codes = fsq_layer.indices_to_codes(tokens)
+
+    # Convert 4-dimensional codes into 256 dimensions
+    quantized_latents = fsq_layer.project_out(codes)
+
+    # Reconstruct image
+    reconstructed = decoder(
+        quantized_latents,
+        training=False
+    )
+
+    return reconstructed
+
+# ----------------- VQVAE Trainer -----------------
+# --------------------------------------------------
+# FSQ-VAE Trainer
+# --------------------------------------------------
+
+
+class FSQVAETrainer(tf.keras.Model):
+
+    def __init__(
+        self,
+        latent_dim=256,
+        levels=(5, 5, 5, 8),
+        **kwargs
+    ):
+
+        super(FSQVAETrainer, self).__init__(**kwargs)
+
+        (
+            self.fsqvae,
+            self.encoder,
+            self.decoder,
+            self.fsq_layer
+        ) = get_fsqvae(
+            latent_dim=latent_dim,
+            levels=levels
+        )
+
+        self.total_loss_tracker = keras.metrics.Mean(
+            name="total_loss"
+        )
+
+        self.recon_loss_tracker = keras.metrics.Mean(
+            name="reconstruction_loss"
+        )
+
+    @property
+    def metrics(self):
+
+        return [
+            self.total_loss_tracker,
+            self.recon_loss_tracker
+        ]
+
+    # --------------------------------------------------
+    # Training step
+    # --------------------------------------------------
+
+    def train_step(self, data):
+
+        images, _, _ = tf.keras.utils.unpack_x_y_sample_weight(
+            data
+        )
+
+        with tf.GradientTape() as tape:
+
+            reconstructed, tokens = self.fsqvae(
+                images,
+                training=True
+            )
+
+            # Reconstruction loss
+            recon_loss = tf.reduce_mean(
+                tf.square(images - reconstructed)
+            )
+
+            # FSQ has no codebook or commitment loss
+            total_loss = recon_loss
+
+        gradients = tape.gradient(
+            total_loss,
+            self.fsqvae.trainable_variables
+        )
+
+        gradient_variable_pairs = [
+            (gradient, variable)
+            for gradient, variable in zip(
+                gradients,
+                self.fsqvae.trainable_variables
+            )
+            if gradient is not None
+        ]
+
+        self.optimizer.apply_gradients(
+            gradient_variable_pairs
+        )
+
+        self.total_loss_tracker.update_state(
+            total_loss
+        )
+
+        self.recon_loss_tracker.update_state(
+            recon_loss
+        )
+
+        return {
+            "total_loss": self.total_loss_tracker.result(),
+            "reconstruction_loss": self.recon_loss_tracker.result()
+        }
+
+    # --------------------------------------------------
+    # Validation step
+    # --------------------------------------------------
+
+    def test_step(self, data):
+
+        images, _, _ = tf.keras.utils.unpack_x_y_sample_weight(
+            data
+        )
+
+        reconstructed, tokens = self.fsqvae(
+            images,
+            training=False
+        )
+
+        recon_loss = tf.reduce_mean(
+            tf.square(images - reconstructed)
+        )
+
+        self.total_loss_tracker.update_state(
+            recon_loss
+        )
+
+        self.recon_loss_tracker.update_state(
+            recon_loss
+        )
+
+        return {
+            "total_loss": self.total_loss_tracker.result(),
+            "reconstruction_loss": self.recon_loss_tracker.result()
+        }
+
+# --------------------------------------------------
+# Initialize trainer
+# --------------------------------------------------
+
+fsqvae_trainer = FSQVAETrainer(
+    latent_dim=LATENT_DIM,
+    levels=FSQ_LEVELS
+)
+
+# Build the nested FSQ-VAE before training
+_ = fsqvae_trainer.fsqvae(
+    tf.zeros((1, 224, 224, 3))
+)
+
+# --------------------------------------------------
+# Compile
+# --------------------------------------------------
+
+fsqvae_trainer.compile(
+    optimizer=Adam(
+        learning_rate=LEARNING_RATE
+    )
+)
+
+print("Trainer initialized successfully")
+
+print(
+    "Trainable parameters:",
+    fsqvae_trainer.fsqvae.count_params()
+)
+
+# ----------------- Example Usage -----------------
+
+
+import os
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras.preprocessing import image
+
+# from vector_quantizer import VQVAETrainer, get_vqvae, get_encoder, get_decoder, VectorQuantizer
+
+DATASET_ROOT = (
+    "/kaggle/input/datasets/hsankesara/"
+    "flickr-image-dataset/flickr30k_images"
+)
+
+IMAGE_ROOT = os.path.join(
+    DATASET_ROOT,
+    "flickr30k_images"
+)
+
+CAPTION_PATH = os.path.join(
+    DATASET_ROOT,
+    "results.csv"
+)
+
+saved_model="/kaggle/working/vq_epoch_4.npy"
+
+# --------------------------------------------------
+# Save FSQ-VAE weights
+# --------------------------------------------------
+
+class SaveFSQVAEWeights(keras.callbacks.Callback):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.output_dir = "/kaggle/working"
+
+        os.makedirs(
+            self.output_dir,
+            exist_ok=True
+        )
+
+    def on_epoch_end(self, epoch, logs=None):
+
+        # Save complete FSQ-VAE
+        self.model.fsqvae.save_weights(
+            os.path.join(
+                self.output_dir,
+                "fsqvae.weights.h5"
+            )
+        )
+
+        # Save encoder
+        self.model.encoder.save_weights(
+            os.path.join(
+                self.output_dir,
+                "encoder_fsq.weights.h5"
+            )
+        )
+
+        # Save decoder
+        self.model.decoder.save_weights(
+            os.path.join(
+                self.output_dir,
+                "decoder_fsq.weights.h5"
+            )
+        )
+
+        print(
+            f"\nFSQ-VAE weights saved after epoch {epoch + 1}"
+        )
+
+# --------------------------------------------------
+# Train FSQ-VAE
+# --------------------------------------------------
+
+callbacks = [
+    SaveFSQVAEWeights(),
+
+    keras.callbacks.ReduceLROnPlateau(
+        monitor="val_reconstruction_loss",
+        factor=0.5,
+        patience=2,
+        min_lr=1e-6,
+        verbose=1
+    ),
+
+    keras.callbacks.EarlyStopping(
+        monitor="val_reconstruction_loss",
+        patience=5,
+        restore_best_weights=True,
+        verbose=1
+    )
+]
+
+history = fsqvae_trainer.fit(
+    train_dataset,
+    validation_data=val_dataset,
+    epochs=EPOCHS,
+    callbacks=callbacks
+)
+
+# --------------------------------------------------
+# Plot losses
+# --------------------------------------------------
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(
+    history.history["reconstruction_loss"],
+    label="Training Reconstruction Loss"
+)
+
+plt.plot(
+    history.history["val_reconstruction_loss"],
+    label="Validation Reconstruction Loss"
+)
+
+plt.xlabel("Epoch")
+plt.ylabel("MSE Loss")
+
+plt.title("FSQ-VAE Training")
+
+plt.legend()
+
+plt.grid(True)
+
+plt.show()
+
+
+# --------------------------------------------------
+# Get trained components
+# --------------------------------------------------
+
+fsqvae = fsqvae_trainer.fsqvae
+
+encoder = fsqvae_trainer.encoder
+
+decoder = fsqvae_trainer.decoder
+
+fsq_layer = fsqvae_trainer.fsq_layer
+
+print("Trained FSQ-VAE components extracted.")
+
+
+# --------------------------------------------------
+# Test FSQ-VAE
+# --------------------------------------------------
+
+test_images = next(iter(val_dataset))[:4]
+
+# Encode images
+latents = encoder(
+    test_images,
+    training=False
+)
+
+# Quantize and extract tokens
+quantized, tokens = fsq_layer(
+    latents,
+    return_indices=True
+)
+
+# Reconstruct directly from tokens
+reconstructed = decode_from_tokens(
+    tokens,
+    fsq_layer,
+    decoder
+)
+
+print("Original image shape:", test_images.shape)
+
+print("Encoder latent shape:", latents.shape)
+
+print("Quantized latent shape:", quantized.shape)
+
+print("FSQ token shape:", tokens.shape)
+
+print("Reconstructed image shape:", reconstructed.shape)
+
+print(
+    "Minimum token ID:",
+    tf.reduce_min(tokens).numpy()
+)
+
+print(
+    "Maximum token ID:",
+    tf.reduce_max(tokens).numpy()
+)
+
+print(
+    "Unique tokens in test batch:",
+    tf.shape(tf.unique(tf.reshape(tokens, [-1]))[0]).numpy()
+)
+
+
+# --------------------------------------------------
+# Visualize reconstruction
+# --------------------------------------------------
+
+original_images = test_images.numpy()
+
+reconstructed_images = reconstructed.numpy()
+
+plt.figure(figsize=(12, 8))
+
+for i in range(4):
+
+    # Original image
+    plt.subplot(4, 2, 2 * i + 1)
+
+    plt.imshow(
+        np.clip(original_images[i], 0, 1)
+    )
+
+    plt.title("Original Image")
+
+    plt.axis("off")
+
+    # Reconstructed image
+    plt.subplot(4, 2, 2 * i + 2)
+
+    plt.imshow(
+        np.clip(reconstructed_images[i], 0, 1)
+    )
+
+    plt.title("FSQ Reconstruction")
+
+    plt.axis("off")
+
+plt.tight_layout()
+
+plt.show()
+
+# --------------------------------------------------
+# Token usage analysis
+# --------------------------------------------------
+
+all_tokens = []
+
+for images in val_dataset:
+
+    latents = encoder(
+        images,
+        training=False
+    )
+
+    _, tokens = fsq_layer(
+        latents,
+        return_indices=True
+    )
+
+    all_tokens.append(
+        tf.reshape(tokens, [-1])
+    )
+
+all_tokens = tf.concat(
+    all_tokens,
+    axis=0
+)
+
+unique_tokens = tf.unique(
+    all_tokens
+)[0]
+
+print("Total possible tokens:", FSQ_VOCAB_SIZE)
+
+print("Unique tokens used:", len(unique_tokens))
+
+print(
+    "Token utilization:",
+    round(
+        len(unique_tokens.numpy()) /
+        FSQ_VOCAB_SIZE * 100,
+        2
+    ),
+    "%"
+)
+
+# Token frequency
+token_counts = tf.math.bincount(
+    all_tokens,
+    minlength=FSQ_VOCAB_SIZE,
+    maxlength=FSQ_VOCAB_SIZE
+)
+
+plt.figure(figsize=(14, 5))
+
+plt.bar(
+    np.arange(FSQ_VOCAB_SIZE),
+    token_counts.numpy()
+)
+
+plt.xlabel("FSQ Token ID")
+
+plt.ylabel("Frequency")
+
+plt.title("FSQ Token Distribution")
+
+plt.show()
+
+
+# --------------------------------------------------
+# Load trained FSQ-VAE
+# --------------------------------------------------
+
+loaded_fsqvae, loaded_encoder, loaded_decoder, loaded_fsq_layer = get_fsqvae(
+    latent_dim=LATENT_DIM,
+    levels=FSQ_LEVELS
+)
+
+# Build model before loading weights
+_ = loaded_fsqvae(
+    tf.zeros((1, 224, 224, 3))
+)
+
+loaded_fsqvae.load_weights(
+    "/kaggle/working/fsqvae.weights.h5"
+)
+
+print("FSQ-VAE weights loaded successfully.")
+
+
+#--------------------------------------spatial_video_FSQ not tested-----------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+# ----------------- Vector Quantizer -----------------
+# --------------------------------------------------
+# Finite Scalar Quantization
+# --------------------------------------------------
+
+class FSQ(layers.Layer):
+
+    def __init__(
+        self,
+        embedding_dim=256,
+        levels=(5, 5, 5, 8),
+        **kwargs
+    ):
+
+        super(FSQ, self).__init__(**kwargs)
+
+        self.embedding_dim = embedding_dim
+
+        self.levels = tuple(levels)
+
+        self.num_dimensions = len(self.levels)
+
+        self.vocab_size = int(np.prod(self.levels))
+
+        # Project 256 dimensions to 4 dimensions
+        self.project_in = layers.Dense(
+            self.num_dimensions
+        )
+
+        # Project 4 dimensions back to 256
+        self.project_out = layers.Dense(
+            embedding_dim
+        )
+
+        # Mixed-radix representation
+        basis = np.cumprod(
+            [1] + list(self.levels[:-1])
+        )
+
+        self.basis = tf.constant(
+            basis,
+            dtype=tf.int32
+        )
+
+        self.levels_tensor = tf.constant(
+            self.levels,
+            dtype=tf.int32
+        )
+
+    # --------------------------------------------------
+    # Quantization
+    # --------------------------------------------------
+
+    def quantize(self, z):
+
+        # Bound values between -1 and 1
+        z = tf.tanh(z)
+
+        level_values = tf.cast(
+            self.levels_tensor - 1,
+            z.dtype
+        )
+
+        # Convert continuous values to level positions
+        scaled = (
+            (z + 1.0) *
+            level_values /
+            2.0
+        )
+
+        rounded = tf.round(scaled)
+
+        # Convert level positions back to [-1, 1]
+        quantized = (
+            2.0 * rounded / level_values
+        ) - 1.0
+
+        # Straight-through estimator
+        quantized_st = (
+            z +
+            tf.stop_gradient(quantized - z)
+        )
+
+        return quantized_st, tf.cast(
+            rounded,
+            tf.int32
+        )
+
+    # --------------------------------------------------
+    # Convert scalar codes to token IDs
+    # --------------------------------------------------
+
+    def codes_to_indices(self, codes):
+
+        indices = tf.reduce_sum(
+            codes * self.basis,
+            axis=-1
+        )
+
+        return indices
+
+    # --------------------------------------------------
+    # Convert token IDs back to scalar codes
+    # --------------------------------------------------
+
+    def indices_to_codes(self, indices):
+
+        digits = tf.math.floormod(
+            indices[..., tf.newaxis] // self.basis,
+            self.levels_tensor
+        )
+
+        level_values = tf.cast(
+            self.levels_tensor - 1,
+            tf.float32
+        )
+
+        codes = (
+            2.0 *
+            tf.cast(digits, tf.float32) /
+            level_values
+        ) - 1.0
+
+        return codes
+
+    # --------------------------------------------------
+    # Forward pass
+    # --------------------------------------------------
+
+    def call(self, x, return_indices=False):
+
+        # 256 -> 4
+        z = self.project_in(x)
+
+        # Quantize the 4-dimensional representation
+        quantized, rounded = self.quantize(z)
+
+        # Convert 4 scalar codes into one token ID
+        tokens = self.codes_to_indices(rounded)
+
+        # 4 -> 256
+        output = self.project_out(quantized)
+
+        if return_indices:
+            return output, tokens
+
+        return output
+
+    # --------------------------------------------------
+    # Decode token IDs
+    # --------------------------------------------------
+
+    def decode_indices(self, tokens):
+
+        codes = self.indices_to_codes(tokens)
+
+        quantized_latents = self.project_out(codes)
+
+        return quantized_latents
+
+    # --------------------------------------------------
+    # Serialization configuration
+    # --------------------------------------------------
+
+    def get_config(self):
+
+        config = super().get_config()
+
+        config.update({
+            "embedding_dim": self.embedding_dim,
+            "levels": self.levels
+        })
+
+        return config
+
+
+vgg = tf.keras.applications.VGG16(include_top=False, weights="imagenet")
+vgg.trainable = False
+
+def perceptual_loss(x, y):
+    # VGG expects inputs in range [0,255] and BGR ordering
+    x_v = tf.keras.applications.vgg16.preprocess_input(x * 255.0)
+    y_v = tf.keras.applications.vgg16.preprocess_input(y * 255.0)
+    feat_x = vgg(x_v)
+    feat_y = vgg(y_v)
+    return tf.reduce_mean((feat_x - feat_y) ** 2)
+
+
+# --------------------------------------------------
+# Encoder
+# --------------------------------------------------
+
+def get_spatiotemporal_encoder(latent_dim=256):
+
+    inputs = keras.Input(
+        shape=(16, 224, 224, 3)
+    )
+
+    # Spatial downsampling
+    x = layers.Conv3D(
+        128,
+        kernel_size=(3, 4, 4),
+        strides=(1, 2, 2),
+        padding="same",
+        activation="relu"
+    )(inputs)
+
+    # 16 x 112 x 112 x 128
+
+    x = layers.Conv3D(
+        256,
+        kernel_size=(3, 4, 4),
+        strides=(2, 2, 2),
+        padding="same",
+        activation="relu"
+    )(x)
+
+    # 8 x 56 x 56 x 256
+
+    x = layers.Conv3D(
+        latent_dim,
+        kernel_size=1,
+        padding="same"
+    )(x)
+
+    # 8 x 56 x 56 x 256
+
+    return keras.Model(
+        inputs,
+        x,
+        name="spatiotemporal_encoder"
+    )# ----------------- Decoder -----------------
+
+# --------------------------------------------------
+# Decoder
+# --------------------------------------------------
+
+def get_spatiotemporal_decoder(latent_dim=256):
+
+    inputs = keras.Input(
+        shape=(8, 56, 56, latent_dim)
+    )
+
+    # 8 x 56 x 56 x 256
+    x = layers.Conv3DTranspose(
+        256,
+        kernel_size=(3, 4, 4),
+        strides=(2, 2, 2),
+        padding="same",
+        activation="relu"
+    )(inputs)
+
+    # 16 x 112 x 112 x 256
+    x = layers.Conv3DTranspose(
+        128,
+        kernel_size=(3, 4, 4),
+        strides=(1, 2, 2),
+        padding="same",
+        activation="relu"
+    )(x)
+
+    # 16 x 224 x 224 x 128
+    outputs = layers.Conv3DTranspose(
+        3,
+        kernel_size=3,
+        padding="same",
+        activation="sigmoid"
+    )(x)
+
+    # 16 x 224 x 224 x 3
+
+    return keras.Model(
+        inputs,
+        outputs,
+        name="spatiotemporal_decoder"
+    )
+
+# ----------------- VQ-VAE Model -----------------
+# --------------------------------------------------
+# Build FSQ-VAE
+# --------------------------------------------------
+
+def get_spatiotemporal_fsqvae(
+    latent_dim=256,
+    levels=(5, 5, 5, 8)
+):
+
+    encoder = get_spatiotemporal_encoder(
+        latent_dim
+    )
+
+    decoder = get_spatiotemporal_decoder(
+        latent_dim
+    )
+
+    fsq_layer = FSQ(
+        embedding_dim=latent_dim,
+        levels=levels
+    )
+
+    inputs = keras.Input(
+        shape=(16, 224, 224, 3)
+    )
+
+    latents = encoder(inputs)
+
+    quantized, tokens = fsq_layer(
+        latents,
+        return_indices=True
+    )
+
+    outputs = decoder(quantized)
+
+    model = keras.Model(
+        inputs,
+        [outputs, tokens],
+        name="spatiotemporal_fsqvae"
+    )
+
+    return model, encoder, decoder, fsq_layer
+
+
+# ----------------- Decode from Tokens -----------------
+# --------------------------------------------------
+# Decode token IDs into images
+# --------------------------------------------------
+
+def decode_from_tokens(
+    tokens,
+    fsq_layer,
+    decoder
+):
+
+    # Convert token IDs into 4-dimensional FSQ codes
+    codes = fsq_layer.indices_to_codes(tokens)
+
+    # Convert 4-dimensional codes into 256 dimensions
+    quantized_latents = fsq_layer.project_out(codes)
+
+    # Reconstruct image
+    reconstructed = decoder(
+        quantized_latents,
+        training=False
+    )
+
+    return reconstructed
+
+# ----------------- VQVAE Trainer -----------------
+# --------------------------------------------------
+# FSQ-VAE Trainer
+# --------------------------------------------------
+
+class FSQVAETrainer(tf.keras.Model):
+
+    def __init__(
+        self,
+        latent_dim=256,
+        levels=(5, 5, 5, 8),
+        **kwargs
+    ):
+
+        super(FSQVAETrainer, self).__init__(**kwargs)
+
+        (
+            self.fsqvae,
+            self.encoder,
+            self.decoder,
+            self.fsq_layer
+        ) = get_fsqvae(
+            latent_dim=latent_dim,
+            levels=levels
+        )
+
+        self.total_loss_tracker = keras.metrics.Mean(
+            name="total_loss"
+        )
+
+        self.recon_loss_tracker = keras.metrics.Mean(
+            name="reconstruction_loss"
+        )
+
+    @property
+    def metrics(self):
+
+        return [
+            self.total_loss_tracker,
+            self.recon_loss_tracker
+        ]
+
+    # --------------------------------------------------
+    # Training step
+    # --------------------------------------------------
+
+    def train_step(self, data):
+
+        images, _, _ = tf.keras.utils.unpack_x_y_sample_weight(
+            data
+        )
+
+        with tf.GradientTape() as tape:
+
+            reconstructed, tokens = self.fsqvae(
+                images,
+                training=True
+            )
+
+            # Reconstruction loss
+            recon_loss = tf.reduce_mean(
+                tf.square(images - reconstructed)
+            )
+
+            # FSQ has no codebook or commitment loss
+            total_loss = recon_loss
+
+        gradients = tape.gradient(
+            total_loss,
+            self.fsqvae.trainable_variables
+        )
+
+        gradient_variable_pairs = [
+            (gradient, variable)
+            for gradient, variable in zip(
+                gradients,
+                self.fsqvae.trainable_variables
+            )
+            if gradient is not None
+        ]
+
+        self.optimizer.apply_gradients(
+            gradient_variable_pairs
+        )
+
+        self.total_loss_tracker.update_state(
+            total_loss
+        )
+
+        self.recon_loss_tracker.update_state(
+            recon_loss
+        )
+
+        return {
+            "total_loss": self.total_loss_tracker.result(),
+            "reconstruction_loss": self.recon_loss_tracker.result()
+        }
+
+    # --------------------------------------------------
+    # Validation step
+    # --------------------------------------------------
+
+    def test_step(self, data):
+
+        images, _, _ = tf.keras.utils.unpack_x_y_sample_weight(
+            data
+        )
+
+        reconstructed, tokens = self.fsqvae(
+            images,
+            training=False
+        )
+
+        recon_loss = tf.reduce_mean(
+            tf.square(images - reconstructed)
+        )
+
+        self.total_loss_tracker.update_state(
+            recon_loss
+        )
+
+        self.recon_loss_tracker.update_state(
+            recon_loss
+        )
+
+        return {
+            "total_loss": self.total_loss_tracker.result(),
+            "reconstruction_loss": self.recon_loss_tracker.result()
+        }
+
+# --------------------------------------------------
+# Initialize trainer
+# --------------------------------------------------
+
+fsqvae_trainer = FSQVAETrainer(
+    latent_dim=LATENT_DIM,
+    levels=FSQ_LEVELS
+)
+
+# Build the nested FSQ-VAE before training
+_ = fsqvae_trainer.fsqvae(
+    tf.zeros((1, 224, 224, 3))
+)
+
+# --------------------------------------------------
+# Compile
+# --------------------------------------------------
+
+fsqvae_trainer.compile(
+    optimizer=Adam(
+        learning_rate=LEARNING_RATE
+    )
+)
+
+print("Trainer initialized successfully")
+
+print(
+    "Trainable parameters:",
+    fsqvae_trainer.fsqvae.count_params()
+)
+
+# ----------------- Example Usage -----------------
+
+
+import os
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras.preprocessing import image
+
+# from vector_quantizer import VQVAETrainer, get_vqvae, get_encoder, get_decoder, VectorQuantizer
+
+DATASET_ROOT = (
+    "/kaggle/input/datasets/hsankesara/"
+    "flickr-image-dataset/flickr30k_images"
+)
+
+IMAGE_ROOT = os.path.join(
+    DATASET_ROOT,
+    "flickr30k_images"
+)
+
+CAPTION_PATH = os.path.join(
+    DATASET_ROOT,
+    "results.csv"
+)
+
+saved_model="/kaggle/working/vq_epoch_4.npy"
+
+# --------------------------------------------------
+# Save FSQ-VAE weights
+# --------------------------------------------------
+
+class SaveFSQVAEWeights(keras.callbacks.Callback):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.output_dir = "/kaggle/working"
+
+        os.makedirs(
+            self.output_dir,
+            exist_ok=True
+        )
+
+    def on_epoch_end(self, epoch, logs=None):
+
+        # Save complete FSQ-VAE
+        self.model.fsqvae.save_weights(
+            os.path.join(
+                self.output_dir,
+                "fsqvae.weights.h5"
+            )
+        )
+
+        # Save encoder
+        self.model.encoder.save_weights(
+            os.path.join(
+                self.output_dir,
+                "encoder_fsq.weights.h5"
+            )
+        )
+
+        # Save decoder
+        self.model.decoder.save_weights(
+            os.path.join(
+                self.output_dir,
+                "decoder_fsq.weights.h5"
+            )
+        )
+
+        print(
+            f"\nFSQ-VAE weights saved after epoch {epoch + 1}"
+        )
+
+# --------------------------------------------------
+# Train FSQ-VAE
+# --------------------------------------------------
+
+callbacks = [
+    SaveFSQVAEWeights(),
+
+    keras.callbacks.ReduceLROnPlateau(
+        monitor="val_reconstruction_loss",
+        factor=0.5,
+        patience=2,
+        min_lr=1e-6,
+        verbose=1
+    ),
+
+    keras.callbacks.EarlyStopping(
+        monitor="val_reconstruction_loss",
+        patience=5,
+        restore_best_weights=True,
+        verbose=1
+    )
+]
+
+history = fsqvae_trainer.fit(
+    train_dataset,
+    validation_data=val_dataset,
+    epochs=EPOCHS,
+    callbacks=callbacks
+)
+
+# --------------------------------------------------
+# Plot losses
+# --------------------------------------------------
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(
+    history.history["reconstruction_loss"],
+    label="Training Reconstruction Loss"
+)
+
+plt.plot(
+    history.history["val_reconstruction_loss"],
+    label="Validation Reconstruction Loss"
+)
+
+plt.xlabel("Epoch")
+plt.ylabel("MSE Loss")
+
+plt.title("FSQ-VAE Training")
+
+plt.legend()
+
+plt.grid(True)
+
+plt.show()
+
+
+# --------------------------------------------------
+# Get trained components
+# --------------------------------------------------
+
+fsqvae = fsqvae_trainer.fsqvae
+
+encoder = fsqvae_trainer.encoder
+
+decoder = fsqvae_trainer.decoder
+
+fsq_layer = fsqvae_trainer.fsq_layer
+
+print("Trained FSQ-VAE components extracted.")
+
+
+# --------------------------------------------------
+# Test FSQ-VAE
+# --------------------------------------------------
+
+test_images = next(iter(val_dataset))[:4]
+
+# Encode images
+latents = encoder(
+    test_images,
+    training=False
+)
+
+# Quantize and extract tokens
+quantized, tokens = fsq_layer(
+    latents,
+    return_indices=True
+)
+
+# Reconstruct directly from tokens
+reconstructed = decode_from_tokens(
+    tokens,
+    fsq_layer,
+    decoder
+)
+
+print("Original image shape:", test_images.shape)
+
+print("Encoder latent shape:", latents.shape)
+
+print("Quantized latent shape:", quantized.shape)
+
+print("FSQ token shape:", tokens.shape)
+
+print("Reconstructed image shape:", reconstructed.shape)
+
+print(
+    "Minimum token ID:",
+    tf.reduce_min(tokens).numpy()
+)
+
+print(
+    "Maximum token ID:",
+    tf.reduce_max(tokens).numpy()
+)
+
+print(
+    "Unique tokens in test batch:",
+    tf.shape(tf.unique(tf.reshape(tokens, [-1]))[0]).numpy()
+)
+
+
+# --------------------------------------------------
+# Visualize reconstruction
+# --------------------------------------------------
+
+original_images = test_images.numpy()
+
+reconstructed_images = reconstructed.numpy()
+
+plt.figure(figsize=(12, 8))
+
+for i in range(4):
+
+    # Original image
+    plt.subplot(4, 2, 2 * i + 1)
+
+    plt.imshow(
+        np.clip(original_images[i], 0, 1)
+    )
+
+    plt.title("Original Image")
+
+    plt.axis("off")
+
+    # Reconstructed image
+    plt.subplot(4, 2, 2 * i + 2)
+
+    plt.imshow(
+        np.clip(reconstructed_images[i], 0, 1)
+    )
+
+    plt.title("FSQ Reconstruction")
+
+    plt.axis("off")
+
+plt.tight_layout()
+
+plt.show()
+
+# --------------------------------------------------
+# Token usage analysis
+# --------------------------------------------------
+
+all_tokens = []
+
+for images in val_dataset:
+
+    latents = encoder(
+        images,
+        training=False
+    )
+
+    _, tokens = fsq_layer(
+        latents,
+        return_indices=True
+    )
+
+    all_tokens.append(
+        tf.reshape(tokens, [-1])
+    )
+
+all_tokens = tf.concat(
+    all_tokens,
+    axis=0
+)
+
+unique_tokens = tf.unique(
+    all_tokens
+)[0]
+
+print("Total possible tokens:", FSQ_VOCAB_SIZE)
+
+print("Unique tokens used:", len(unique_tokens))
+
+print(
+    "Token utilization:",
+    round(
+        len(unique_tokens.numpy()) /
+        FSQ_VOCAB_SIZE * 100,
+        2
+    ),
+    "%"
+)
+
+# Token frequency
+token_counts = tf.math.bincount(
+    all_tokens,
+    minlength=FSQ_VOCAB_SIZE,
+    maxlength=FSQ_VOCAB_SIZE
+)
+
+plt.figure(figsize=(14, 5))
+
+plt.bar(
+    np.arange(FSQ_VOCAB_SIZE),
+    token_counts.numpy()
+)
+
+plt.xlabel("FSQ Token ID")
+
+plt.ylabel("Frequency")
+
+plt.title("FSQ Token Distribution")
+
+plt.show()
+
+
+# --------------------------------------------------
+# Load trained FSQ-VAE
+# --------------------------------------------------
+
+loaded_fsqvae, loaded_encoder, loaded_decoder, loaded_fsq_layer = get_fsqvae(
+    latent_dim=LATENT_DIM,
+    levels=FSQ_LEVELS
+)
+
+# Build model before loading weights
+_ = loaded_fsqvae(
+    tf.zeros((1, 224, 224, 3))
+)
+
+loaded_fsqvae.load_weights(
+    "/kaggle/working/fsqvae.weights.h5"
+)
+
+print("FSQ-VAE weights loaded successfully.")
+
+
